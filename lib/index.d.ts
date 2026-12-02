@@ -4,7 +4,7 @@ import { KeyLike } from "node:crypto";
 declare const CONTROL_PROTOCOL = "dsh-remote-control.v1";
 declare const PROTOCOL_VERSION: 1;
 declare const MAX_MESSAGE_BYTES: number;
-declare const CAPABILITIES: readonly ["heartbeat-v1"];
+declare const CAPABILITIES: readonly ["heartbeat-v1", "exec-v1", "files-v1"];
 interface HelloWithoutSignature {
   type: 'hello';
   protocol: 1;
@@ -69,7 +69,7 @@ interface HeartbeatFrame {
 declare class ProtocolError extends Error {
   name: string;
 }
-declare function parseServerFrame(data: string | Buffer): ServerFrame;
+declare function parseServerFrame(data: string | Buffer): ServerFrame | undefined;
 declare function publicKeySha256(publicKeyPem: string): string;
 declare function signaturePayload(challenge: string, helloWithoutSignature: HelloWithoutSignature): Buffer;
 declare function signHello(challenge: string, helloWithoutSignature: HelloWithoutSignature, privateKey: KeyLike | string): HelloFrame;

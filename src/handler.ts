@@ -1,61 +1,96 @@
 /**
  * Phase-2 handler: dispatches exec-request/file-* frames from the hub to the
  * executor, forwarding binary stdout/stderr/file-data back through the WSS.
- * Attached in the active phase of the WSS connection, alongside heartbeat.
+ * Installed on the socket during the active phase, alongside heartbeat.
+ *
+ * Correctness rules this module owns:
+ *  - per-operation send cursors so journal replay never duplicates output;
+ *  - all binary payloads go through chunked framing (≤65535 bytes per frame);
+ *  - stream-abort maps streamId → operation id, not the other way round;
+ *  - file writes use the 7-byte header offsets and atomic temp+rename.
  * @module dsh-remote-daemon/handler
  */
+import { createHash, randomUUID } from 'node:crypto'
+import { open, rename, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import WebSocket from 'ws'
 import { stderrLogger } from './log.js'
 import { defaultLedger } from './ledger.js'
 import { exec as execCmd, cancelExec } from './executor.js'
-import { createHash } from 'node:crypto'
-import { open } from 'node:fs/promises'
+import { CHANNEL_FILE_DATA, CHANNEL_STDERR, CHANNEL_STDOUT, packBinary, sendBinary } from './channels.js'
 
-import {
-  CHANNEL_STDOUT, CHANNEL_STDERR, CHANNEL_FILE_DATA,
-  packBinary,
-} from './channels.js'
+const WS_OPEN = 1
+const SEND_CURSOR = new WeakMap<WebSocket, Map<string, number>>()
+const STREAM_OWNER = new WeakMap<WebSocket, Map<number, string>>()
 
-export function handlePhase2(frame: Record<string, unknown>, ws: WebSocket, state: unknown): void {
+function cursorFor(ws: WebSocket, opId: string): number {
+  let map = SEND_CURSOR.get(ws)
+  if (map === undefined) { map = new Map(); SEND_CURSOR.set(ws, map) }
+  return map.get(opId) ?? 0
+}
+
+function advanceCursor(ws: WebSocket, opId: string, seq: number): void {
+  let map = SEND_CURSOR.get(ws)
+  if (map === undefined) { map = new Map(); SEND_CURSOR.set(ws, map) }
+  map.set(opId, seq)
+}
+
+function ownerFor(ws: WebSocket, streamId: number): string | undefined {
+  return STREAM_OWNER.get(ws)?.get(streamId)
+}
+
+function claimStream(ws: WebSocket, streamId: number, opId: string): void {
+  let map = STREAM_OWNER.get(ws)
+  if (map === undefined) { map = new Map(); STREAM_OWNER.set(ws, map) }
+  map.set(streamId, opId)
+}
+
+function releaseStream(ws: WebSocket, streamId: number): void {
+  STREAM_OWNER.get(ws)?.delete(streamId)
+}
+
+export function handlePhase2(frame: Record<string, unknown>, ws: WebSocket, _state: unknown): void {
   const logger = stderrLogger
   const type = String(frame.type ?? '')
-  const send = (f: unknown) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f)) }
+  const send = (f: unknown) => { if (ws.readyState === WS_OPEN) ws.send(JSON.stringify(f)) }
 
   if (type === 'exec-request') {
     const opId = String(frame.operationId ?? '')
-    const cmd = String(frame.command ?? '')
+    const command = String(frame.command ?? '')
     const cwd = frame.cwd === undefined ? undefined : String(frame.cwd)
-    const env = frame.env !== null && typeof frame.env === 'object' ? frame.env as Record<string, string> : undefined
+    const env = frame.env !== null && typeof frame.env === 'object' && !Array.isArray(frame.env)
+      ? frame.env as Record<string, string>
+      : undefined
     const deadlineMs = frame.deadlineMs === undefined ? undefined : Number(frame.deadlineMs)
-    const maxOutputBytes = frame.maxOutputBytes === undefined ? undefined : Number(frame.maxOutputBytes)
     const streamId = Number(frame.streamId ?? 0)
-    if (!opId || !cmd || !streamId || streamId < 1) return
+    if (opId === '' || command === '' || !Number.isSafeInteger(streamId) || streamId < 1) return
 
+    claimStream(ws, streamId, opId)
     defaultLedger.getOrCreate(opId, 'exec', cwd).then(op => {
+      const existing = defaultLedger.get(op.opId)
+      if (existing !== undefined && (existing.state === 'running' || existing.state === 'started')) return
+
       defaultLedger.transition(op.opId, 'accepted')
-      execCmd(op, cmd, env, deadlineMs).then(handle => {
+      execCmd(op, command, env, deadlineMs).then(handle => {
         send({ type: 'exec-accepted', streamId, operationId: opId, pid: handle.pid })
 
-        // forward buffered stdout/stderr that accumulated before this frame was sent
+        // Journal replay with a send cursor: every event is forwarded exactly once.
         const drain = () => {
-          if (handle.done) {
-            defaultLedger.getEvents(opId).forEach(e => {
-              const bin = packBinary(e.channel === 'stdout' ? CHANNEL_STDOUT : CHANNEL_STDERR, streamId, e.data)
-              if (ws.readyState === WebSocket.OPEN) ws.send(bin)
-            })
-            send({ type: 'exec-exit', streamId, exitCode: handle.exitCode, signal: handle.signal, truncated: handle.truncated })
-            return
+          const events = defaultLedger.getEvents(opId, cursorFor(ws, opId))
+          for (const event of events) {
+            sendBinary(ws, WS_OPEN, event.channel === 'stdout' ? CHANNEL_STDOUT : CHANNEL_STDERR, streamId, event.data)
+            advanceCursor(ws, opId, event.seq)
           }
-          const events = defaultLedger.getEvents(opId)
-          for (const e of events) {
-            const bin = packBinary(e.channel === 'stdout' ? CHANNEL_STDOUT : CHANNEL_STDERR, streamId, e.data)
-            if (ws.readyState === WebSocket.OPEN) ws.send(bin)
+          if (handle.done) {
+            send({ type: 'exec-exit', streamId, exitCode: handle.exitCode, ...(handle.signal === undefined ? {} : { signal: handle.signal }), truncated: handle.truncated })
+            releaseStream(ws, streamId)
+            return
           }
           setTimeout(drain, 50)
         }
         drain()
       }).catch(err => {
-        send({ type: 'exec-exit', streamId, exitCode: -1, signal: undefined, truncated: false })
+        send({ type: 'exec-exit', streamId, exitCode: -1, truncated: false })
         logger.log('warn', 'exec failed', { opId, error: err.message })
       })
     })
@@ -64,9 +99,9 @@ export function handlePhase2(frame: Record<string, unknown>, ws: WebSocket, stat
 
   if (type === 'stream-abort') {
     const streamId = Number(frame.streamId ?? 0)
-    if (!streamId) return
-    // Find the op by scanning active list — exec-request carries opId, abort only has streamId
-    cancelExec(String(streamId))
+    if (!Number.isSafeInteger(streamId) || streamId < 1) return
+    const owner = ownerFor(ws, streamId)
+    if (owner !== undefined) cancelExec(owner)
     return
   }
 
@@ -76,19 +111,19 @@ export function handlePhase2(frame: Record<string, unknown>, ws: WebSocket, stat
     const offset = Number(frame.offset ?? 0) | 0
     const maxBytes = Number(frame.maxBytes ?? 4096) | 0
     const streamId = Number(frame.streamId ?? 0)
-    if (!opId || !path || !streamId) return
+    if (opId === '' || path === '' || !Number.isSafeInteger(streamId) || streamId < 1 || maxBytes <= 0) return
+
+    claimStream(ws, streamId, opId)
     defaultLedger.getOrCreate(opId, 'read-file').then(op => {
       defaultLedger.transition(op.opId, 'started')
       open(path, 'r').then(async fd => {
         try {
-          const buf = Buffer.alloc(Math.min(maxBytes, 16 * 1024 * 1024))
-          const { bytesRead } = await fd.read(buf, 0, buf.length, offset)
+          const buffer = Buffer.alloc(Math.min(maxBytes, 16 * 1024 * 1024))
+          const { bytesRead } = await fd.read(buffer, 0, buffer.byteLength, offset)
           await fd.close()
-          const data = buf.subarray(0, bytesRead)
-          const truncated = bytesRead < maxBytes ? false : true // conservative
-          send({ type: 'file-read-chunk', streamId, size: data.byteLength })
-          if (ws.readyState === WebSocket.OPEN) ws.send(packBinary(CHANNEL_FILE_DATA, streamId, data))
-          send({ type: 'file-read-result', streamId, size: data.byteLength, truncated })
+          const data = buffer.subarray(0, bytesRead)
+          sendBinary(ws, WS_OPEN, CHANNEL_FILE_DATA, streamId, data)
+          send({ type: 'file-read-result', streamId, size: data.byteLength, truncated: bytesRead >= buffer.byteLength })
           defaultLedger.transition(op.opId, 'completed')
         } catch (e) {
           await fd.close().catch(() => {})
@@ -109,38 +144,54 @@ export function handlePhase2(frame: Record<string, unknown>, ws: WebSocket, stat
     const size = Number(frame.size ?? 0)
     const mode = frame.mode === undefined ? 0o644 : Number(frame.mode)
     const streamId = Number(frame.streamId ?? 0)
-    if (!opId || !path || !streamId) return
+    if (opId === '' || path === '' || !Number.isSafeInteger(streamId) || streamId < 1 || !Number.isSafeInteger(size) || size < 0) return
 
+    claimStream(ws, streamId, opId)
     defaultLedger.getOrCreate(opId, 'write-file').then(op => {
       defaultLedger.transition(op.opId, 'started')
       send({ type: 'file-write-accepted', streamId, operationId: opId })
 
-      // Accumulate file-data binary frames
       const chunks: Buffer[] = []
       let total = 0
       const timer = setTimeout(() => {
-        if (total === 0) { defaultLedger.transition(op.opId, 'timeout', { error: 'no data received for write' }); send({ type: 'file-write-result', streamId, committed: false }) }
+        if (total === 0) {
+          defaultLedger.transition(op.opId, 'timeout', { error: 'no data received for write' })
+          send({ type: 'file-write-result', streamId, committed: false })
+          releaseStream(ws, streamId)
+        }
       }, 30_000)
-      const onMessage = (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
+      const onMessage = (message: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
         if (!isBinary) return
-        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
-        if (buf[0] === CHANNEL_FILE_DATA && buf.readUInt32BE(1) === streamId) {
-          chunks.push(buf.subarray(5))
-          total += buf.subarray(5).length
+        const source = message instanceof ArrayBuffer ? Buffer.from(message)
+          : Buffer.isBuffer(message) ? message : Buffer.concat(message as Buffer[])
+        // Parse every framed chunk inside this WebSocket message.
+        let offset = 0
+        while (offset + 7 <= source.byteLength) {
+          const length = source.readUInt16BE(offset + 5)
+          if (source.byteLength < offset + 7 + length) break
+          const channel = source[offset] ?? 1
+          const frameStream = source.readUInt32BE(offset + 1)
+          const payload = source.subarray(offset + 7, offset + 7 + length)
+          offset += 7 + length
+          if (channel !== CHANNEL_FILE_DATA || frameStream !== streamId) continue
+          chunks.push(payload)
+          total += payload.byteLength
           if (total >= size) {
             clearTimeout(timer)
             const content = Buffer.concat(chunks)
             const hash = createHash('sha256').update(content).digest('hex')
-            import('node:fs/promises').then(fs => {
-              fs.writeFile(path, content, { mode }).then(() => {
-                send({ type: 'file-write-result', streamId, committed: true, sha256: hash })
-                defaultLedger.transition(op.opId, 'completed')
-              }).catch(e => {
-                send({ type: 'file-write-result', streamId, committed: false })
-                defaultLedger.transition(op.opId, 'failed', { error: e.message })
-              })
+            const temp = join(dirname(path), `.${randomUUID()}.tmp`)
+            writeFile(temp, content, { mode }).then(() => rename(temp, path)).then(() => {
+              send({ type: 'file-write-result', streamId, committed: true, sha256: hash })
+              defaultLedger.transition(op.opId, 'completed')
+            }).catch(e => {
+              send({ type: 'file-write-result', streamId, committed: false })
+              defaultLedger.transition(op.opId, 'failed', { error: e.message })
+            }).finally(() => {
+              ws.off('message', onMessage)
+              releaseStream(ws, streamId)
             })
-            ws.off('message', onMessage)
+            return
           }
         }
       }
@@ -148,4 +199,5 @@ export function handlePhase2(frame: Record<string, unknown>, ws: WebSocket, stat
     })
     return
   }
+
 }

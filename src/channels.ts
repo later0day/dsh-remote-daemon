@@ -22,12 +22,27 @@ export interface BinaryFrame {
   readonly data: Buffer
 }
 
-export function packBinary(channel: number, streamId: number, data: Buffer): Buffer {
-  const header = Buffer.allocUnsafe(7)
-  header[0] = channel
-  header.writeUInt32BE(streamId, 1)
-  header.writeUInt16BE(data.byteLength, 5)
-  return Buffer.concat([header, data])
+export function packBinary(channel: number, streamId: number, data: Buffer): Buffer[] {
+  const frames: Buffer[] = []
+  // Zero-length payloads still produce one empty frame so the receiver can
+  // observe stream activity; chunking keeps each frame ≤65535 bytes.
+  let offset = 0
+  do {
+    const piece = data.subarray(offset, offset + 0xffff)
+    const header = Buffer.allocUnsafe(7)
+    header[0] = channel
+    header.writeUInt32BE(streamId, 1)
+    header.writeUInt16BE(piece.byteLength, 5)
+    frames.push(Buffer.concat([header, piece]))
+    offset += 0xffff
+  } while (offset < data.byteLength)
+  return frames
+}
+
+/** Send every frame of a chunked payload on one open WebSocket. */
+export function sendBinary(ws: { readyState: number; send(buffer: Buffer): void }, open: number, channel: number, streamId: number, data: Buffer): void {
+  if (ws.readyState !== open) return
+  for (const frame of packBinary(channel, streamId, data)) ws.send(frame)
 }
 
 /** Read exactly one binary frame; advances `offset`. Returns undefined on underflow. */

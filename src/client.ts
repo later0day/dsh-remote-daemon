@@ -192,7 +192,10 @@ function connectSession(
         return
       }
       const frame = parseServerFrame(rawDataToBuffer(data))
-
+      if (frame === undefined) {
+        handlePhase2(JSON.parse(rawDataToBuffer(data).toString()) as Record<string, unknown>, socket, identity.kind === 'device' ? identity.state : { deviceId: '', server: '' } as unknown as import('./state.js').DaemonState)
+        return
+      }
       if (frame.type === 'error') {
         logger.log('warn', 'server reported error', { code: frame.code, message: frame.message })
         return

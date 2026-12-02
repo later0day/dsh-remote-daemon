@@ -92,10 +92,12 @@ function cancel(opId: string): boolean {
   const entry = active.get(opId)
   if (entry === undefined) return false
   entry.handle.cancelled = true
-  entry.process.kill('SIGINT')
+  try { entry.process.kill('SIGINT') } catch { /* already gone */ }
   setTimeout(() => { if (!entry.handle.done) entry.process.kill('SIGTERM') }, 5_000)
   setTimeout(() => { if (!entry.handle.done) entry.process.kill('SIGKILL') }, 10_000)
   return true
 }
+
+export function activeOpIds(): readonly string[] { return [...active.keys()] }
 
 export { run as exec, cancel as cancelExec }

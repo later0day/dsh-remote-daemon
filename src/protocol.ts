@@ -9,7 +9,7 @@ import {
 export const CONTROL_PROTOCOL = 'dsh-remote-control.v1'
 export const PROTOCOL_VERSION = 1 as const
 export const MAX_MESSAGE_BYTES = 1024 * 1024
-export const CAPABILITIES = ['heartbeat-v1'] as const
+export const CAPABILITIES = ['heartbeat-v1','exec-v1','files-v1'] as const
 
 export interface HelloWithoutSignature {
   type: 'hello'
@@ -159,7 +159,7 @@ function parseJson(data: string | Buffer): Record<string, unknown> {
   return value
 }
 
-export function parseServerFrame(data: string | Buffer): ServerFrame {
+export function parseServerFrame(data: string | Buffer): ServerFrame | undefined {
   const object = parseJson(data)
   const type = requireString(object, 'type')
 
@@ -231,7 +231,8 @@ export function parseServerFrame(data: string | Buffer): ServerFrame {
     return { type, code: requireString(object, 'code'), message: requireString(object, 'message') }
   }
 
-  throw new ProtocolError(`unsupported frame type: ${type}`)
+  return undefined
+throw new ProtocolError(`unsupported frame type: ${type}`)
 }
 
 export function publicKeySha256(publicKeyPem: string): string {
