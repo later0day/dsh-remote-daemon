@@ -1,0 +1,145 @@
+/**
+ * Phase-2 binary multi-channel framing over the existing WSS control connection.
+ * JSON control frames (text messages) carry request/acceptance/result metadata.
+ * Binary frames carry stdout, stderr, and file data with a 7-byte header.
+ *
+ * Binary frame layout:
+ *   byte 0: channel kind (1=stdout, 2=stderr, 3=file-data)
+ *   bytes 1-4: stream_id (uint32 big-endian)
+ *   bytes 5-6: payload_length (uint16 big-endian, 1-65535)
+ *   bytes 7+: payload
+ * @module dsh-remote-daemon/channels
+ */
+import { randomUUID } from 'node:crypto'
+
+export const CHANNEL_STDOUT = 0x01
+export const CHANNEL_STDERR = 0x02
+export const CHANNEL_FILE_DATA = 0x03
+
+export interface BinaryFrame {
+  readonly channel: number
+  readonly streamId: number
+  readonly data: Buffer
+}
+
+export function packBinary(channel: number, streamId: number, data: Buffer): Buffer {
+  const header = Buffer.allocUnsafe(7)
+  header[0] = channel
+  header.writeUInt32BE(streamId, 1)
+  header.writeUInt16BE(data.byteLength, 5)
+  return Buffer.concat([header, data])
+}
+
+/** Read exactly one binary frame; advances `offset`. Returns undefined on underflow. */
+export function unpackOne(src: Buffer, offset: number): { frame: BinaryFrame; nextOffset: number } | undefined {
+  if (src.byteLength < offset + 7) return undefined
+  const layer = src.subarray(offset)
+  const length = layer.readUInt16BE(5)
+  if (src.byteLength < offset + 7 + length) return undefined
+  const channel = layer[0] ?? 1
+  const streamId = layer.readUInt32BE(1)
+  const data = layer.subarray(7, 7 + length)
+  return { frame: { channel, streamId, data }, nextOffset: offset + 7 + length }
+}
+
+export function unpackAll(payload: Buffer | ArrayBuffer | readonly Buffer[]): BinaryFrame[] {
+  const src = payload instanceof ArrayBuffer ? Buffer.from(payload)
+    : Buffer.isBuffer(payload) ? payload : Buffer.concat(payload as Buffer[])
+  const frames: BinaryFrame[] = []
+  let offset = 0
+  for (;;) {
+    const next = unpackOne(src, offset)
+    if (next === undefined) break
+    frames.push(next.frame)
+    offset = next.nextOffset
+  }
+  return frames
+}
+
+// ---- phase-2 control frames ----
+
+export interface ExecRequestFrame {
+  readonly type: 'exec-request'
+  readonly streamId: number
+  readonly operationId: string
+  readonly command: string
+  readonly cwd?: string
+  readonly env?: Record<string, string>
+  readonly deadlineMs?: number
+  readonly maxOutputBytes?: number
+}
+
+export interface ExecAcceptedFrame {
+  readonly type: 'exec-accepted'
+  readonly streamId: number
+  readonly operationId: string
+  readonly pid: number
+}
+
+export interface ExecExitFrame {
+  readonly type: 'exec-exit'
+  readonly streamId: number
+  readonly exitCode: number | null
+  readonly signal?: string
+  readonly truncated: boolean
+}
+
+export interface FileReadRequestFrame {
+  readonly type: 'file-read-request'
+  readonly streamId: number
+  readonly operationId: string
+  readonly path: string
+  readonly offset: number
+  readonly maxBytes: number
+}
+
+export interface FileReadChunkFrame {
+  readonly type: 'file-read-chunk'
+  readonly streamId: number
+  readonly size: number
+}
+
+export interface FileReadResultFrame {
+  readonly type: 'file-read-result'
+  readonly streamId: number
+  readonly size: number
+  readonly truncated: boolean
+}
+
+export interface FileWriteRequestFrame {
+  readonly type: 'file-write-request'
+  readonly streamId: number
+  readonly operationId: string
+  readonly path: string
+  readonly size: number
+  readonly mode?: number
+}
+
+export interface FileWriteAcceptedFrame {
+  readonly type: 'file-write-accepted'
+  readonly streamId: number
+  readonly operationId: string
+}
+
+export interface FileWriteResultFrame {
+  readonly type: 'file-write-result'
+  readonly streamId: number
+  readonly committed: boolean
+  readonly sha256?: string
+}
+
+export interface StreamAbortFrame {
+  readonly type: 'stream-abort'
+  readonly streamId: number
+}
+
+export type Phase2ClientFrame =
+  | ExecAcceptedFrame | ExecExitFrame
+  | FileReadChunkFrame | FileReadResultFrame
+  | FileWriteAcceptedFrame | FileWriteResultFrame
+  | StreamAbortFrame
+
+export type Phase2ServerFrame =
+  | ExecRequestFrame
+  | FileReadRequestFrame | FileWriteRequestFrame
+  | StreamAbortFrame

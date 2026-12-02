@@ -1,6 +1,7 @@
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { arch, hostname, platform } from 'node:os'
 import WebSocket, { type RawData } from 'ws'
+import { handlePhase2 } from './handler.js'
 import { type Logger, stderrLogger } from './log.js'
 import {
   CAPABILITIES,
@@ -185,7 +186,11 @@ function connectSession(
     }
 
     async function handleMessage(data: RawData, isBinary: boolean): Promise<void> {
-      if (isBinary) throw new ProtocolError('binary frames are not supported')
+      if (isBinary) {
+        // Phase-2 binary data frames are consumed by the handler's active-file-write listener.
+        // No action here — handler.ts installs its own 'message' listener when a file-write is in flight.
+        return
+      }
       const frame = parseServerFrame(rawDataToBuffer(data))
 
       if (frame.type === 'error') {
@@ -231,7 +236,10 @@ function connectSession(
       }
 
       if (frame.type !== 'heartbeat-ack') {
-        throw new ProtocolError('expected heartbeat acknowledgement or ping')
+        // Phase-2 frames are dispatched to the handler on the same socket
+        const state = identity.kind === 'device' ? identity.state : { deviceId: '', server: '' } as unknown as import('./state.js').DaemonState
+        handlePhase2(frame as unknown as Record<string, unknown>, socket, state)
+        return
       }
       if (frame.generation !== generation || frame.seq >= sequence) {
         throw new ProtocolError('heartbeat acknowledgement does not match an emitted heartbeat')
