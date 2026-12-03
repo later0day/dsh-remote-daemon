@@ -232,7 +232,6 @@ export function parseServerFrame(data: string | Buffer): ServerFrame | undefined
   }
 
   return undefined
-throw new ProtocolError(`unsupported frame type: ${type}`)
 }
 
 export function publicKeySha256(publicKeyPem: string): string {
