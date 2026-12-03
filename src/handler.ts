@@ -18,6 +18,7 @@ import { stderrLogger } from './log.js'
 import { defaultLedger } from './ledger.js'
 import { exec as execCmd, cancelExec } from './executor.js'
 import { CHANNEL_FILE_DATA, CHANNEL_STDERR, CHANNEL_STDOUT, packBinary, sendBinary } from './channels.js'
+import { openPty, ptyClose, ptyResize, ptyStreams } from './pty.js'
 
 const WS_OPEN = 1
 const SEND_CURSOR = new WeakMap<WebSocket, Map<string, number>>()
@@ -94,6 +95,42 @@ export function handlePhase2(frame: Record<string, unknown>, ws: WebSocket, _sta
         logger.log('warn', 'exec failed', { opId, error: err.message })
       })
     })
+    return
+  }
+
+  if (type === 'pty-open') {
+    const streamId = Number(frame.streamId ?? 0)
+    if (!Number.isSafeInteger(streamId) || streamId < 1) return
+    const command = frame.command === undefined ? undefined : String(frame.command)
+    const cols = frame.cols === undefined ? 80 : Number(frame.cols)
+    const rows = frame.rows === undefined ? 24 : Number(frame.rows)
+    const cwd = frame.cwd === undefined ? undefined : String(frame.cwd)
+    const error = openPty(ws, streamId, { ...(command === undefined ? {} : { command }), cols, rows, ...(cwd === undefined ? {} : { cwd }) })
+    if (error === undefined) send({ type: 'pty-opened', streamId })
+    else send({ type: 'pty-error', streamId, error })
+    return
+  }
+
+  if (type === 'pty-resize') {
+    const streamId = Number(frame.streamId ?? 0)
+    const cols = Number(frame.cols ?? 80)
+    const rows = Number(frame.rows ?? 24)
+    if (!Number.isSafeInteger(streamId) || streamId < 1) return
+    const resized = ptyResize(streamId, cols, rows)
+    send(resized ? { type: 'pty-resized', streamId } : { type: 'pty-error', streamId, error: 'no such pty' })
+    return
+  }
+
+  if (type === 'pty-close') {
+    const streamId = Number(frame.streamId ?? 0)
+    if (!Number.isSafeInteger(streamId) || streamId < 1) return
+    const closed = ptyClose(streamId)
+    send(closed ? { type: 'pty-closed', streamId } : { type: 'pty-error', streamId, error: 'no such pty' })
+    return
+  }
+
+  if (type === 'pty-list') {
+    send({ type: 'pty-sessions', streams: ptyStreams() })
     return
   }
 

@@ -2,6 +2,8 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { arch, hostname, platform } from 'node:os'
 import WebSocket, { type RawData } from 'ws'
 import { handlePhase2 } from './handler.js'
+import { CHANNEL_PTY_INPUT } from './channels.js'
+import { ptyInput } from './pty.js'
 import { type Logger, stderrLogger } from './log.js'
 import {
   CAPABILITIES,
@@ -187,8 +189,18 @@ function connectSession(
 
     async function handleMessage(data: RawData, isBinary: boolean): Promise<void> {
       if (isBinary) {
-        // Phase-2 binary data frames are consumed by the handler's active-file-write listener.
-        // No action here — handler.ts installs its own 'message' listener when a file-write is in flight.
+        // Phase-2/3 binary frames: file-write data is consumed by the handler's
+        // active listener; PTY input frames are routed here.
+        const buf = rawDataToBuffer(data)
+        if (buf.byteLength >= 7) {
+          const channel = buf[0] ?? 1
+          if (channel === CHANNEL_PTY_INPUT) {
+            const streamId = buf.readUInt32BE(1)
+            const length = buf.readUInt16BE(5)
+            if (buf.byteLength >= 7 + length) ptyInput(streamId, buf.subarray(7, 7 + length))
+            return
+          }
+        }
         return
       }
       const frame = parseServerFrame(rawDataToBuffer(data))

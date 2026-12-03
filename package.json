@@ -28,6 +28,7 @@
     "check": "npm run typecheck && npm run test && npm run build"
   },
   "dependencies": {
+    "node-pty": "^1.1.0",
     "ws": "^8.18.3"
   },
   "devDependencies": {

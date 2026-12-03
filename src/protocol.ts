@@ -9,7 +9,7 @@ import {
 export const CONTROL_PROTOCOL = 'dsh-remote-control.v1'
 export const PROTOCOL_VERSION = 1 as const
 export const MAX_MESSAGE_BYTES = 1024 * 1024
-export const CAPABILITIES = ['heartbeat-v1','exec-v1','files-v1'] as const
+export const CAPABILITIES = ['heartbeat-v1','exec-v1','files-v1','pty-v1'] as const
 
 export interface HelloWithoutSignature {
   type: 'hello'

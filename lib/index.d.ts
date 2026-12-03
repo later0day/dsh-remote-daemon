@@ -4,7 +4,7 @@ import { KeyLike } from "node:crypto";
 declare const CONTROL_PROTOCOL = "dsh-remote-control.v1";
 declare const PROTOCOL_VERSION: 1;
 declare const MAX_MESSAGE_BYTES: number;
-declare const CAPABILITIES: readonly ["heartbeat-v1", "exec-v1", "files-v1"];
+declare const CAPABILITIES: readonly ["heartbeat-v1", "exec-v1", "files-v1", "pty-v1"];
 interface HelloWithoutSignature {
   type: 'hello';
   protocol: 1;

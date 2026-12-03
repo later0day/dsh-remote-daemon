@@ -15,6 +15,9 @@ import { randomUUID } from 'node:crypto'
 export const CHANNEL_STDOUT = 0x01
 export const CHANNEL_STDERR = 0x02
 export const CHANNEL_FILE_DATA = 0x03
+/** Phase-3: PTY output relayed hub←daemon; PTY input travels as hub→daemon binary on the same channel id. */
+export const CHANNEL_PTY_OUTPUT = 0x04
+export const CHANNEL_PTY_INPUT = 0x05
 
 export interface BinaryFrame {
   readonly channel: number
