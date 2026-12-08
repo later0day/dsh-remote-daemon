@@ -85,6 +85,8 @@ export interface ExecRequestFrame {
   readonly env?: Record<string, string>
   readonly deadlineMs?: number
   readonly maxOutputBytes?: number
+  readonly roots?: readonly string[]
+  readonly scope?: string
 }
 
 export interface ExecAcceptedFrame {
@@ -100,6 +102,7 @@ export interface ExecExitFrame {
   readonly exitCode: number | null
   readonly signal?: string
   readonly truncated: boolean
+  readonly error?: string
 }
 
 export interface FileReadRequestFrame {
@@ -109,6 +112,8 @@ export interface FileReadRequestFrame {
   readonly path: string
   readonly offset: number
   readonly maxBytes: number
+  readonly roots?: readonly string[]
+  readonly scope?: string
 }
 
 export interface FileReadChunkFrame {
@@ -122,6 +127,7 @@ export interface FileReadResultFrame {
   readonly streamId: number
   readonly size: number
   readonly truncated: boolean
+  readonly error?: string
 }
 
 export interface FileWriteRequestFrame {
@@ -131,6 +137,8 @@ export interface FileWriteRequestFrame {
   readonly path: string
   readonly size: number
   readonly mode?: number
+  readonly roots?: readonly string[]
+  readonly scope?: string
 }
 
 export interface FileWriteAcceptedFrame {
@@ -144,6 +152,7 @@ export interface FileWriteResultFrame {
   readonly streamId: number
   readonly committed: boolean
   readonly sha256?: string
+  readonly error?: string
 }
 
 export interface StreamAbortFrame {
