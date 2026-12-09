@@ -13,10 +13,13 @@ export interface ExecHandle {
   stdoutBytes: number
   stderrBytes: number
   cancelled: boolean
+  timedOut: boolean
   done: boolean
   exitCode: number | null
   signal?: string
   truncated: boolean
+  stdoutTruncated: boolean
+  stderrTruncated: boolean
   error?: string
   drain(): Promise<void>
   forceKill(): void
@@ -24,13 +27,23 @@ export interface ExecHandle {
 
 const active = new Map<string, { process: ChildProcess; handle: ExecHandle; deadline?: NodeJS.Timeout }>()
 
-let drainPromise = Promise.resolve()
+function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (pid === undefined) return
+  try {
+    if (process.platform !== 'win32') process.kill(-pid, signal)
+    else child.kill(signal)
+  } catch {
+    try { child.kill(signal) } catch { /* process already exited */ }
+  }
+}
 
 async function run(
   op: OpRecord,
   command: string,
   env?: Record<string, string>,
   deadlineMs?: number,
+  maxOutputBytes: number = MAX_OUTPUT,
 ): Promise<ExecHandle> {
   if (active.has(op.opId)) throw new Error(`operation ${op.opId} is already running`)
 
@@ -42,48 +55,91 @@ async function run(
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     })
+    let finishDrain!: () => void
+    const drainPromise = new Promise<void>(resolveDrain => { finishDrain = resolveDrain })
     const handle: ExecHandle = {
-      pid: child.pid ?? 0, stdoutBytes: 0, stderrBytes: 0, cancelled: false, done: false, exitCode: null, truncated: false,
+      pid: child.pid ?? 0, stdoutBytes: 0, stderrBytes: 0, cancelled: false, timedOut: false, done: false, exitCode: null,
+      truncated: false, stdoutTruncated: false, stderrTruncated: false,
       drain() { return drainPromise },
-      forceKill() { child.kill('SIGKILL') },
+      forceKill() { signalProcessGroup(child, 'SIGKILL') },
     }
     const entry: { process: ChildProcess; handle: ExecHandle; deadline?: NodeJS.Timeout } = { process: child, handle }
     defaultLedger.transition(op.opId, 'running', { pid: handle.pid })
     active.set(op.opId, entry)
     if (deadlineMs !== undefined && deadlineMs > 0) {
-      entry.deadline = setTimeout(() => { cancel(op.opId); defaultLedger.transition(op.opId, 'timeout', { error: 'deadline exceeded' }) }, deadlineMs)
+      entry.deadline = setTimeout(() => {
+        handle.timedOut = true
+        cancel(op.opId)
+        defaultLedger.transition(op.opId, 'timeout', { error: 'deadline exceeded' })
+      }, deadlineMs)
+      entry.deadline.unref()
     }
 
-    let stdoutTotal = 0, stderrTotal = 0
-    child.stdout!.on('data', (chunk: Buffer) => {
-      if (handle.done || stdoutTotal >= MAX_OUTPUT) return
-      const remaining = MAX_OUTPUT - stdoutTotal
-      const data = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk
-      stdoutTotal += data.byteLength
-      if (stdoutTotal >= MAX_OUTPUT) handle.truncated = true
-      handle.stdoutBytes += data.byteLength
-      defaultLedger.appendEvent(op.opId, 'stdout', data)
-    })
-    child.stderr!.on('data', (chunk: Buffer) => {
-      if (handle.done || stderrTotal >= MAX_OUTPUT) return
-      const remaining = MAX_OUTPUT - stderrTotal
-      const data = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk
-      stderrTotal += data.byteLength
-      if (stderrTotal >= MAX_OUTPUT) handle.truncated = true
-      handle.stderrBytes += data.byteLength
-      defaultLedger.appendEvent(op.opId, 'stderr', data)
-    })
+    const outputLimit = Number.isSafeInteger(maxOutputBytes)
+      ? Math.max(0, Math.min(maxOutputBytes, MAX_OUTPUT))
+      : MAX_OUTPUT
+    const stdout: Buffer[] = []
+    const stderr: Buffer[] = []
+    let stdoutBytes = 0, stderrBytes = 0
+    const appendTail = (target: Buffer[], chunk: Buffer, channel: 'stdout' | 'stderr') => {
+      if (handle.done || chunk.byteLength === 0) return
+      target.push(chunk)
+      if (channel === 'stdout') stdoutBytes += chunk.byteLength
+      else stderrBytes += chunk.byteLength
+      let bytes = channel === 'stdout' ? stdoutBytes : stderrBytes
+      let truncated = false
+      while (bytes > outputLimit && target.length > 0) {
+        truncated = true
+        handle.truncated = true
+        if (channel === 'stdout') handle.stdoutTruncated = true
+        else handle.stderrTruncated = true
+        const first = target[0]!
+        const excess = bytes - outputLimit
+        if (first.byteLength <= excess) {
+          target.shift()
+          bytes -= first.byteLength
+        } else {
+          target[0] = first.subarray(excess)
+          bytes -= excess
+        }
+      }
+      if (truncated) {
+        while (target.length > 0) {
+          const first = target[0]!
+          let offset = 0
+          while (offset < first.byteLength && (first[offset]! & 0xc0) === 0x80) offset += 1
+          if (offset === 0) break
+          bytes -= offset
+          if (offset < first.byteLength) {
+            target[0] = first.subarray(offset)
+            break
+          }
+          target.shift()
+        }
+      }
+      if (channel === 'stdout') stdoutBytes = bytes
+      else stderrBytes = bytes
+    }
+    child.stdout!.on('data', (chunk: Buffer) => appendTail(stdout, chunk, 'stdout'))
+    child.stderr!.on('data', (chunk: Buffer) => appendTail(stderr, chunk, 'stderr'))
 
     const settled = (code: number | null, signal: string | null) => {
       if (handle.done) return
+      for (const data of stdout) defaultLedger.appendEvent(op.opId, 'stdout', data)
+      for (const data of stderr) defaultLedger.appendEvent(op.opId, 'stderr', data)
+      handle.stdoutBytes = stdoutBytes
+      handle.stderrBytes = stderrBytes
       handle.done = true; handle.exitCode = signal === null ? code : null
       if (signal !== null) handle.signal = signal
       const e = active.get(op.opId); if (e?.deadline !== undefined) clearTimeout(e.deadline)
       active.delete(op.opId)
-      defaultLedger.transition(op.opId, handle.cancelled ? 'cancelled' : code === 0 ? 'completed' : 'failed')
+      if (!handle.timedOut) {
+        defaultLedger.transition(op.opId, handle.cancelled ? 'cancelled' : handle.error === undefined && code === 0 ? 'completed' : 'failed')
+      }
+      finishDrain()
     }
-    child.on('exit', settled)
-    child.on('error', (err: Error) => { handle.error = err.message; settled(null, null) })
+    child.on('close', settled)
+    child.on('error', (err: Error) => { handle.error = err.message })
     resolve(handle)
   })
 }
@@ -92,9 +148,11 @@ function cancel(opId: string): boolean {
   const entry = active.get(opId)
   if (entry === undefined) return false
   entry.handle.cancelled = true
-  try { entry.process.kill('SIGINT') } catch { /* already gone */ }
-  setTimeout(() => { if (!entry.handle.done) entry.process.kill('SIGTERM') }, 5_000)
-  setTimeout(() => { if (!entry.handle.done) entry.process.kill('SIGKILL') }, 10_000)
+  signalProcessGroup(entry.process, 'SIGINT')
+  const terminate = setTimeout(() => { if (!entry.handle.done) signalProcessGroup(entry.process, 'SIGTERM') }, 5_000)
+  const kill = setTimeout(() => { if (!entry.handle.done) signalProcessGroup(entry.process, 'SIGKILL') }, 10_000)
+  terminate.unref()
+  kill.unref()
   return true
 }
 

@@ -1,10 +1,16 @@
 /** Canonical daemon-side confinement for hub-dispatched paths. */
-import { realpath } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { constants } from 'node:fs'
+import { open, realpath, stat, type FileHandle } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 
 function contained(root: string, target: string): boolean {
   const child = relative(root, target)
-  return child === '' || (!child.startsWith('..') && !isAbsolute(child))
+  return child === '' || (child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child))
+}
+
+async function sameFile(handle: FileHandle, path: string): Promise<boolean> {
+  const [opened, resolved] = await Promise.all([handle.stat(), stat(path)])
+  return opened.dev === resolved.dev && opened.ino === resolved.ino
 }
 
 async function canonicalRoots(roots: readonly string[]): Promise<readonly string[]> {
@@ -54,15 +60,51 @@ export async function canonicalExistingPath(path: string, roots: readonly string
   return target
 }
 
-export async function canonicalWritablePath(path: string, roots: readonly string[], scope?: string): Promise<string> {
+/** Open first, then validate the opened inode so a symlink swap cannot redirect a read. */
+export async function openAllowedFile(path: string, roots: readonly string[], scope?: string): Promise<FileHandle> {
   if (!isAbsolute(path)) throw new Error(`path operation denied: path is not absolute: ${path}`)
-  let target: string
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
   try {
-    target = await realpath(path)
+    const target = await realpath(path)
+    if (!await sameFile(handle, target)) throw new Error(`path operation denied: path changed while it was opened: ${path}`)
+    await assertAllowed(target, roots, scope, path)
+    return handle
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    target = join(await realpath(dirname(path)), basename(path))
+    await handle.close().catch(() => undefined)
+    throw error
   }
-  await assertAllowed(target, roots, scope, path)
-  return target
+}
+
+export interface WritablePathHandle {
+  readonly directory: FileHandle
+  /** Descriptor-relative destination on Linux, canonical destination elsewhere. */
+  readonly path: string
+  readonly canonicalPath: string
+}
+
+/** Pin and validate the target's parent directory for the duration of an atomic write. */
+export async function openAllowedWritablePath(path: string, roots: readonly string[], scope?: string): Promise<WritablePathHandle> {
+  if (!isAbsolute(path)) throw new Error(`path operation denied: path is not absolute: ${path}`)
+  const parentInput = dirname(path)
+  const directory = await open(parentInput, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0))
+  try {
+    const parent = await realpath(parentInput)
+    if (!await sameFile(directory, parent)) throw new Error(`path operation denied: parent changed while it was opened: ${path}`)
+    const canonicalPath = join(parent, basename(path))
+    await assertAllowed(canonicalPath, roots, scope, path)
+    // Linux procfs keeps all subsequent operations anchored to this exact open directory.
+    const anchoredParent = process.platform === 'linux'
+      ? `/proc/self/fd/${String(directory.fd)}`
+      : process.platform === 'darwin' ? `/dev/fd/${String(directory.fd)}` : parent
+    return { directory, path: join(anchoredParent, basename(path)), canonicalPath }
+  } catch (error) {
+    await directory.close().catch(() => undefined)
+    throw error
+  }
+}
+
+export async function canonicalWritablePath(path: string, roots: readonly string[], scope?: string): Promise<string> {
+  const writable = await openAllowedWritablePath(path, roots, scope)
+  await writable.directory.close()
+  return writable.canonicalPath
 }

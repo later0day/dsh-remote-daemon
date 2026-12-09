@@ -102,6 +102,9 @@ export interface ExecExitFrame {
   readonly exitCode: number | null
   readonly signal?: string
   readonly truncated: boolean
+  readonly stdoutTruncated?: boolean
+  readonly stderrTruncated?: boolean
+  readonly timedOut?: boolean
   readonly error?: string
 }
 

@@ -42,6 +42,16 @@ describe('daemon path policy', () => {
       .rejects.toThrow(/no remote roots/u)
   })
 
+  it('allows descendants whose names begin with two dots', async () => {
+    const { root } = await fixture()
+    const cache = join(root, '..cache')
+    await mkdir(cache)
+    await writeFile(join(cache, 'entry.txt'), 'entry')
+
+    await expect(canonicalExistingPath(join(cache, 'entry.txt'), [root]))
+      .resolves.toBe(join(cache, 'entry.txt'))
+  })
+
   it('enforces a project scope inside the broader configured root', async () => {
     const { root } = await fixture()
     const project = join(root, 'project')
