@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { canonicalExistingPath, canonicalWritablePath, rootsFromFrame } from '../src/path-policy.js'
+import { canonicalExistingPath, canonicalWritablePath, isUnavailableRootError, rootsFromFrame } from '../src/path-policy.js'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -22,6 +22,14 @@ async function fixture() {
 }
 
 describe('daemon path policy', () => {
+  it('skips roots that are absent or inaccessible to the daemon user', () => {
+    expect(isUnavailableRootError(Object.assign(new Error('missing'), { code: 'ENOENT' }))).toBe(true)
+    expect(isUnavailableRootError(Object.assign(new Error('denied'), { code: 'EACCES' }))).toBe(true)
+    expect(isUnavailableRootError(Object.assign(new Error('privacy denied'), { code: 'EPERM' }))).toBe(true)
+    expect(isUnavailableRootError(Object.assign(new Error('stale path'), { code: 'ENOTDIR' }))).toBe(true)
+    expect(isUnavailableRootError(Object.assign(new Error('I/O failure'), { code: 'EIO' }))).toBe(false)
+  })
+
   it('canonicalizes paths inside an allowed root', async () => {
     const { root } = await fixture()
     await expect(canonicalExistingPath(join(root, 'inside.txt'), ['/missing-on-this-host', root]))

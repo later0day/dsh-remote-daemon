@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 
-import { resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { ArgumentError, parseArgs, USAGE } from './args.js'
 import { DAEMON_VERSION, enrollDaemon, runDaemon } from './client.js'
 import { stderrLogger } from './log.js'
 import { publicKeySha256 } from './protocol.js'
 import { loadState } from './state.js'
+
+export function daemonExitCode(command: 'enroll' | 'run', terminal: boolean): number {
+  // A terminal device rejection (revoked/auth-failed) is a deliberate stop for
+  // an already-enrolled daemon. Exit successfully so supervision does not
+  // fight the server by restarting forever. Enrollment failures still fail.
+  return terminal && command === 'enroll' ? 1 : 0
+}
 
 function signalController(): AbortController {
   const controller = new AbortController()
@@ -70,11 +75,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         })
       : await runDaemon(await loadState(args.state), { signal: controller.signal })
 
-  return result.terminal ? 1 : 0
+  return daemonExitCode(args.command, result.terminal)
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath !== undefined && fileURLToPath(import.meta.url) === resolve(invokedPath)) {
+// Node resolves the entry module before exposing this flag, so invocation through
+// the atomically switched `current` symlink cannot race a second path lookup.
+if (import.meta.main) {
   main().then(
     (exitCode) => {
       process.exitCode = exitCode

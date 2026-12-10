@@ -24,14 +24,21 @@
   },
   "scripts": {
     "build": "tsdown",
+    "build:distribution": "node scripts/build-distribution.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run && npm run test:installer && npm run test:distribution",
+    "test:installer": "bash test/install.test.sh",
+    "test:distribution": "bash test/distribution.test.sh",
     "check": "npm run typecheck && npm run test && npm run build"
   },
   "dependencies": {
-    "node-pty": "^1.1.0",
-    "ws": "^8.18.3"
+    "node-pty": "1.1.0",
+    "ws": "8.23.1"
   },
+  "bundleDependencies": [
+    "node-pty",
+    "ws"
+  ],
   "devDependencies": {
     "@types/node": "^24.10.1",
     "@types/ws": "^8.18.1",

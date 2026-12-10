@@ -22,7 +22,7 @@ The daemon maintains heartbeats and reconnects with exponential full jitter afte
 
 ## Hub preparation
 
-The hub's `remoteRoots` must include the absolute project root used on each remote platform. Multiple platform-specific roots may coexist:
+The hub's `remoteRoots` must include the absolute project root used on each remote platform. Multiple platform-specific roots may coexist; the daemon ignores entries that do not exist or cannot be traversed by its service account, but at least one accessible root must remain:
 
 ```yaml
 remoteRoots:
@@ -41,19 +41,29 @@ create_host_enrollment({
 
 The returned token is single-use and short-lived. Enrollment generates the device key on the remote host; the token is never persisted in daemon state.
 
-## One-command installer contract
+## One-command installer
 
-The production onboarding experience is one command. The installer endpoint and package distribution must be published before using this form; they are not included in the unpublished `0.1.0` development build yet.
+`scripts/install.sh` is the production installer. Release publishing replaces its `__DSH_REMOTE_SERVER__`, `__DSH_REMOTE_PACKAGE_URL__`, and `__DSH_REMOTE_PACKAGE_SHA256__` defaults. The same values can always be supplied explicitly.
 
-### Linux or per-user macOS
+### Linux
+
+Linux installs a systemd system service and therefore runs the installer as root:
 
 ```sh
-curl -fsSL https://dsh.example/remote/install.sh | bash -s -- \
+curl -fsSL https://dsh.example/remote/install.sh | sudo bash -s -- \
   --token "$ONE_TIME_ENROLLMENT_TOKEN" \
   --label "ecs-prod-01"
 ```
 
-### Unattended macOS host
+### Per-user macOS
+
+```sh
+curl -fsSL https://dsh.example/remote/install.sh | bash -s -- \
+  --token "$ONE_TIME_ENROLLMENT_TOKEN" \
+  --label "mac-workstation"
+```
+
+### Unattended macOS
 
 ```sh
 curl -fsSL https://dsh.example/remote/install.sh | sudo bash -s -- \
@@ -62,34 +72,62 @@ curl -fsSL https://dsh.example/remote/install.sh | sudo bash -s -- \
   --label "mac-mini-build"
 ```
 
-The installer is required to:
-
-1. Detect Linux versus macOS and x64 versus arm64.
-2. Install or select Node.js 24.22.3 without replacing an incompatible system runtime silently.
-3. Download and verify the daemon package.
-4. Install the configured TLS CA when the hub uses a private certificate.
-5. Create the state and project directories with restrictive ownership.
-6. Enroll once, without storing the enrollment token.
-7. Install and start systemd, a LaunchAgent, or a LaunchDaemon as appropriate.
-8. Enable boot/login startup and crash recovery.
-9. Wait for the daemon to become healthy and print diagnostics on failure.
-10. Be idempotent for upgrades while preserving the existing device identity.
-
-The installer exits after setup. Process supervision belongs to systemd or launchd; WSS reconnection belongs to the daemon.
-
-## Manual installation
-
-Until the installer and package endpoint are published, build or obtain the package tarball and install it explicitly:
+For an unpublished installer whose placeholders have not been replaced, pass the distribution coordinates explicitly:
 
 ```sh
-npm install --global ./dsh-remote-daemon-0.1.0.tgz
+bash scripts/install.sh \
+  --server 'wss://dsh.example/remote/v1' \
+  --package-url 'https://dsh.example/remote/dsh-remote-daemon-0.1.0.tgz' \
+  --package-sha256 "$PACKAGE_SHA256" \
+  --token "$ONE_TIME_ENROLLMENT_TOKEN" \
+  --label 'ecs-prod-01'
 ```
+
+Options:
+
+- `--token <token>`: one-time enrollment token. It is required only when no identity state exists and is never persisted.
+- `--label <label>`: label for first enrollment.
+- `--server <wss-url>`: Hub WebSocket URL; the installer requires TLS.
+- `--package-url <https-url>` and `--package-sha256 <hex>`: verified daemon tarball source.
+- `--ca-file <path>`: copy a private CA into the root-owned, service-readable configuration location and set `NODE_EXTRA_CA_CERTS`.
+- `--project-root <absolute-path>`: override `/srv/dsh-projects`, `~/DSHProjects`, or `/Users/Shared/DSHProjects`. `/` is rejected. A newly created directory is owned by the service account; an existing directory is never re-owned or re-moded and must already be readable, writable, and searchable by that account.
+- `--system`: select a macOS system LaunchDaemon instead of a per-user LaunchAgent.
+- `--dry-run`: print detected platform paths and the complete systemd/plist definition without downloading or changing anything.
+- `--platform <linux-x64|linux-arm64|darwin-x64|darwin-arm64>`: override detection for dry-run validation only.
+
+The installer downloads the platform-specific Node.js 24.22.3 archive from `nodejs.org`, verifies its pinned SHA-256, and keeps it private under the DSH installation directory. It never replaces or depends on system Node.js; the generated service prepends only this private runtime to its own `PATH` so remote Workspace helpers work on hosts without system Node.js. Runtime dependencies, including exact `node-pty` and `ws` versions, are bundled in the verified daemon tarball, so installation does not resolve mutable versions from the npm registry. On Linux it installs missing `python3`, `make`, and C++ compiler prerequisites for `node-pty` through apt, dnf, yum, apk, or zypper. It verifies the daemon package before npm installation, enrolls only when `state.json` is absent, configures boot/login startup and crash recovery, and waits for the current daemon process to log a successful Hub connection. A terminal revocation or authentication rejection exits successfully so the service manager does not fight it. Rerunning the installer upgrades the runtime/package/service while preserving the existing device identity and automatically reuses an installed private CA when downloading the upgrade package.
+
+Build the Hub `distributionDir` payload with:
+
+```sh
+npm run build:distribution -- --output ./dist/remote
+```
+
+The output contains `install.sh`, the self-contained daemon tarball, and `manifest.json` with a `kind` safety marker plus `version`, `packageFile`, and `sha256`. The builder replaces only directories carrying that marker and keeps a recoverable previous directory until the new distribution is in place.
+
+## Private-CA bootstrap
+
+The initial `curl` must trust the installer endpoint before the installer can copy that CA. Bootstrap both stages explicitly:
+
+```sh
+curl --fail --silent --show-error --location \
+  --cacert /secure/bootstrap/dsh-root-ca.pem \
+  https://dsh.internal/remote/install.sh | sudo bash -s -- \
+    --ca-file /secure/bootstrap/dsh-root-ca.pem \
+    --token "$ONE_TIME_ENROLLMENT_TOKEN" \
+    --label 'ecs-private-01'
+```
+
+For per-user macOS, omit `sudo`; for a system LaunchDaemon, retain `sudo` and add `--system`. The CA is copied to `/etc/dsh-remote/ca.pem` on Linux, `~/.dsh-remote/ca.pem` for a LaunchAgent, or `/Library/Application Support/DSH Remote/ca.pem` for a LaunchDaemon. Never use `curl -k` or `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+
+## Manual installation
 
 Enrollment creates the state directory with mode `0700` and the private-key state file with mode `0600`. The default path is `$DSH_REMOTE_HOME/state.json`, or `~/.dsh-remote/state.json` when that variable is unset.
 
 ```sh
+npm install --global ./dsh-remote-daemon-0.1.0.tgz
 DSH_REMOTE_HOME=/var/lib/dsh-remote \
-NODE_EXTRA_CA_CERTS=/etc/dsh-remote/dsh-ca.pem \
+NODE_EXTRA_CA_CERTS=/etc/dsh-remote/ca.pem \
 dsh-remote-daemon enroll \
   --server wss://dsh.example/remote/v1 \
   --token "$ONE_TIME_ENROLLMENT_TOKEN" \
@@ -125,7 +163,7 @@ Type=simple
 User=dsh-remote
 Group=dsh-remote
 Environment=DSH_REMOTE_HOME=/var/lib/dsh-remote
-Environment=NODE_EXTRA_CA_CERTS=/etc/dsh-remote/dsh-ca.pem
+Environment=NODE_EXTRA_CA_CERTS=/etc/dsh-remote/ca.pem
 ExecStart=/usr/local/bin/dsh-remote-daemon run
 Restart=on-failure
 RestartSec=5s
@@ -150,7 +188,7 @@ sudo journalctl -u dsh-remote-daemon -f
 
 ## macOS LaunchAgent
 
-Use a LaunchAgent when the daemon should access the signed-in user's projects. Store identity under `~/.dsh-remote`, projects under `~/DSHProjects`, and install `~/Library/LaunchAgents/ai.deepseek.dsh-remote.plist` with `RunAtLoad` and `KeepAlive` enabled.
+Use a LaunchAgent when the daemon should access the signed-in user's projects. Store identity under `~/.dsh-remote`, projects under `~/DSHProjects`, and install `~/Library/LaunchAgents/ai.deepseek.dsh-remote.plist` with `RunAtLoad` enabled. `KeepAlive` restarts unsuccessful exits, but leaves a successful terminal revocation stopped.
 
 A LaunchAgent starts at login and stops at logout. Load it with:
 
@@ -168,7 +206,7 @@ launchctl print "gui/$(id -u)/ai.deepseek.dsh-remote"
 
 ## macOS LaunchDaemon
 
-Use a LaunchDaemon for an unattended Mac mini or build host. Install the plist at `/Library/LaunchDaemons/ai.deepseek.dsh-remote.plist`, keep state in `/Library/Application Support/DSH Remote`, and use `/Users/Shared/DSHProjects` as the confined project root. It starts during boot and does not require an interactive login.
+Use a LaunchDaemon for an unattended Mac mini or build host. The installer creates the hidden, unprivileged `_dshremote` user and group, installs root-owned runtime/package/CA files under `/Library/Application Support/DSH Remote`, keeps service-owned identity in `/Library/Application Support/DSH Remote/State`, and uses `/Users/Shared/DSHProjects` as the service-owned project root. The plist is installed at `/Library/LaunchDaemons/ai.deepseek.dsh-remote.plist`; it starts during boot and does not require an interactive login.
 
 Avoid Desktop, Documents, Downloads, Mail, Photos, and other TCC-protected locations. If those paths are required, an administrator must grant Full Disk Access to the exact daemon/Node executable; launchd alone cannot bypass macOS privacy controls.
 
@@ -183,13 +221,7 @@ sudo launchctl print system/ai.deepseek.dsh-remote
 
 ## Private TLS certificates
 
-Prefer a public DNS name with a publicly trusted certificate. When the hub uses a private or self-signed CA, copy only the CA certificate to the remote host and set:
-
-```sh
-NODE_EXTRA_CA_CERTS=/etc/dsh-remote/dsh-ca.pem
-```
-
-Do not use `NODE_TLS_REJECT_UNAUTHORIZED=0` or a permanent `curl -k` installer. Package downloads must be authenticated and integrity-checked before execution.
+Prefer a public DNS name with a publicly trusted certificate. When the Hub uses a private or self-signed CA, use the installer's `--ca-file` bootstrap documented above. It copies only the CA certificate and sets `NODE_EXTRA_CA_CERTS` in the generated service. Do not use `NODE_TLS_REJECT_UNAUTHORIZED=0` or `curl -k`; Node and daemon downloads are authenticated and SHA-256-verified before installation.
 
 ## Verification
 

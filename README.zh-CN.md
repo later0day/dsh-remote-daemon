@@ -22,7 +22,7 @@ daemon 会发送心跳，并在网络断开后使用带完整随机抖动的指�
 
 ## 中心端准备
 
-Hub 的 `remoteRoots` 必须包含各平台实际使用的绝对项目根目录，可以同时配置 Linux 和 macOS 路径：
+Hub 的 `remoteRoots` 必须包含各平台实际使用的绝对项目根目录，可以同时配置 Linux 和 macOS 路径。daemon 会忽略服务账号无法访问或本机不存在的条目，但必须至少保留一个可访问根目录：
 
 ```yaml
 remoteRoots:
@@ -41,16 +41,26 @@ create_host_enrollment({
 
 返回的令牌只能使用一次并且会很快过期。设备密钥在远程主机本地生成；注册令牌不会写入 daemon 状态文件。
 
-## 一键安装约定
+## 一键安装器
 
-正式产品的接入体验应当只有一条命令。以下接口需要先发布安装脚本和 daemon 包分发端点；当前未发布的 `0.1.0` 开发构建尚未提供该公网安装端点。
+`scripts/install.sh` 是可用的生产安装器。发布时会替换其中的 `__DSH_REMOTE_SERVER__`、`__DSH_REMOTE_PACKAGE_URL__` 和 `__DSH_REMOTE_PACKAGE_SHA256__` 默认值；也可以始终通过命令行显式传入这些值。
 
-### Linux 或用户级 macOS
+### Linux
+
+Linux 安装 systemd 系统服务，因此需要以 root 运行安装器：
+
+```sh
+curl -fsSL https://dsh.example/remote/install.sh | sudo bash -s -- \
+  --token "$ONE_TIME_ENROLLMENT_TOKEN" \
+  --label "ecs-prod-01"
+```
+
+### 用户级 macOS
 
 ```sh
 curl -fsSL https://dsh.example/remote/install.sh | bash -s -- \
   --token "$ONE_TIME_ENROLLMENT_TOKEN" \
-  --label "ecs-prod-01"
+  --label "mac-workstation"
 ```
 
 ### 无人值守 macOS
@@ -62,34 +72,62 @@ curl -fsSL https://dsh.example/remote/install.sh | sudo bash -s -- \
   --label "mac-mini-build"
 ```
 
-安装脚本必须自动完成：
-
-1. 识别 Linux/macOS 和 x64/arm64。
-2. 安装或选择 Node.js 24.22.3，不能静默覆盖不兼容的系统运行时。
-3. 下载并校验 daemon 包。
-4. Hub 使用私有证书时安装指定 CA。
-5. 创建权限受限的状态目录和项目根目录。
-6. 执行一次注册，且不持久化注册令牌。
-7. 按平台安装并启动 systemd、LaunchAgent 或 LaunchDaemon。
-8. 配置开机/登录自启和进程崩溃恢复。
-9. 等待 daemon 健康，并在失败时输出可操作的诊断信息。
-10. 重复执行时支持幂等升级，同时保留已有设备身份。
-
-安装脚本完成初始化后应退出。进程保活由 systemd/launchd 负责，WSS 断线重连由 daemon 自己负责。
-
-## 当前手动安装方式
-
-在安装器和包分发端点发布之前，需要先构建或取得 tarball：
+使用尚未替换占位符的安装脚本时，需要显式提供分发信息：
 
 ```sh
-npm install --global ./dsh-remote-daemon-0.1.0.tgz
+bash scripts/install.sh \
+  --server 'wss://dsh.example/remote/v1' \
+  --package-url 'https://dsh.example/remote/dsh-remote-daemon-0.1.0.tgz' \
+  --package-sha256 "$PACKAGE_SHA256" \
+  --token "$ONE_TIME_ENROLLMENT_TOKEN" \
+  --label 'ecs-prod-01'
 ```
+
+选项：
+
+- `--token <token>`：一次性注册令牌；仅在本机没有身份状态时必需，并且不会持久化。
+- `--label <label>`：首次注册时使用的设备标签。
+- `--server <wss-url>`：Hub WebSocket 地址；安装器强制使用 TLS。
+- `--package-url <https-url>` 与 `--package-sha256 <hex>`：经过校验的 daemon tarball 来源。
+- `--ca-file <path>`：将私有 CA 复制到 root 拥有、服务可读的配置位置，并配置 `NODE_EXTRA_CA_CERTS`。
+- `--project-root <absolute-path>`：覆盖 `/srv/dsh-projects`、`~/DSHProjects` 或 `/Users/Shared/DSHProjects` 默认项目根目录；拒绝 `/`。新建目录归服务账号所有；已有目录绝不会被安装器改 owner 或 mode，且必须已允许服务账号读、写和遍历。
+- `--system`：在 macOS 上安装系统 LaunchDaemon，而不是用户 LaunchAgent。
+- `--dry-run`：输出检测到的平台路径和完整 systemd/plist 内容，不下载或修改任何文件。
+- `--platform <linux-x64|linux-arm64|darwin-x64|darwin-arm64>`：仅供 dry-run 验证时覆盖平台检测。
+
+安装器从 `nodejs.org` 下载对应平台的 Node.js 24.22.3，并使用内置 SHA-256 校验。它把 Node 保存在 DSH 私有安装目录中，不替换也不依赖系统 Node.js；生成的服务只会在自身 `PATH` 前添加该私有运行时，因此没有系统 Node.js 的主机也能执行远程 Workspace 辅助操作。`node-pty`、`ws` 等运行时依赖以精确版本打入已校验的 daemon 包，安装时不会再从 npm registry 解析可变依赖。Linux 上缺少 `node-pty` 所需的 `python3`、`make` 或 C++ 编译器时，安装器会通过 apt、dnf、yum、apk 或 zypper 自动安装。安装器还会在 npm 安装前校验 daemon 包，仅在 `state.json` 不存在时注册，配置开机/登录自启与崩溃恢复，并等待当前 daemon 进程记录成功连接 Hub。终止性的撤销或认证拒绝会正常退出，服务管理器不会反复拉起。重复执行会升级运行时、包和服务，保留已有设备身份，并在下载升级包时自动复用已安装的私有 CA。
+
+生成 Hub `distributionDir` 分发目录：
+
+```sh
+npm run build:distribution -- --output ./dist/remote
+```
+
+输出包含 `install.sh`、自包含的 daemon tarball，以及带有 `kind` 安全标记、`version`、`packageFile`、`sha256` 的 `manifest.json`。构建器只会替换带有该标记的目录，并在新分发就位前保留可恢复的旧目录。
+
+## 私有 CA 首次引导
+
+安装器能够复制 CA 之前，首次 `curl` 本身必须先信任安装脚本端点。两个阶段都需要显式指定 CA：
+
+```sh
+curl --fail --silent --show-error --location \
+  --cacert /secure/bootstrap/dsh-root-ca.pem \
+  https://dsh.internal/remote/install.sh | sudo bash -s -- \
+    --ca-file /secure/bootstrap/dsh-root-ca.pem \
+    --token "$ONE_TIME_ENROLLMENT_TOKEN" \
+    --label 'ecs-private-01'
+```
+
+用户级 macOS 去掉 `sudo`；系统 LaunchDaemon 保留 `sudo` 并增加 `--system`。CA 在 Linux 复制到 `/etc/dsh-remote/ca.pem`，LaunchAgent 复制到 `~/.dsh-remote/ca.pem`，LaunchDaemon 复制到 `/Library/Application Support/DSH Remote/ca.pem`。不得使用 `curl -k` 或 `NODE_TLS_REJECT_UNAUTHORIZED=0`。
+
+## 手动安装
 
 注册时，状态目录权限为 `0700`，私钥状态文件权限为 `0600`。默认状态文件为 `$DSH_REMOTE_HOME/state.json`；未设置该变量时使用 `~/.dsh-remote/state.json`。
 
 ```sh
+npm install --global ./dsh-remote-daemon-0.1.0.tgz
 DSH_REMOTE_HOME=/var/lib/dsh-remote \
-NODE_EXTRA_CA_CERTS=/etc/dsh-remote/dsh-ca.pem \
+NODE_EXTRA_CA_CERTS=/etc/dsh-remote/ca.pem \
 dsh-remote-daemon enroll \
   --server wss://dsh.example/remote/v1 \
   --token "$ONE_TIME_ENROLLMENT_TOKEN" \
@@ -125,7 +163,7 @@ Type=simple
 User=dsh-remote
 Group=dsh-remote
 Environment=DSH_REMOTE_HOME=/var/lib/dsh-remote
-Environment=NODE_EXTRA_CA_CERTS=/etc/dsh-remote/dsh-ca.pem
+Environment=NODE_EXTRA_CA_CERTS=/etc/dsh-remote/ca.pem
 ExecStart=/usr/local/bin/dsh-remote-daemon run
 Restart=on-failure
 RestartSec=5s
@@ -155,7 +193,7 @@ sudo journalctl -u dsh-remote-daemon -f
 - 身份状态：`~/.dsh-remote`
 - 项目目录：`~/DSHProjects`
 - 配置文件：`~/Library/LaunchAgents/ai.deepseek.dsh-remote.plist`
-- 配置：`RunAtLoad=true`、`KeepAlive=true`
+- 配置：`RunAtLoad=true`；`KeepAlive` 仅重启非正常退出，终止性撤销正常退出后保持停止
 
 LaunchAgent 在用户登录时启动，注销时停止：
 
@@ -171,9 +209,11 @@ launchctl print "gui/$(id -u)/ai.deepseek.dsh-remote"
 无人值守 Mac mini 或构建机使用 LaunchDaemon：
 
 - 配置文件：`/Library/LaunchDaemons/ai.deepseek.dsh-remote.plist`
-- 身份状态：`/Library/Application Support/DSH Remote`
-- 项目目录：`/Users/Shared/DSHProjects`
-- 开机启动，不依赖用户登录
+- 服务账户：隐藏的非特权 `_dshremote` 用户和组
+- root 拥有的运行时、包和 CA：`/Library/Application Support/DSH Remote`
+- 服务拥有的身份状态：`/Library/Application Support/DSH Remote/State`
+- 服务拥有的项目目录：`/Users/Shared/DSHProjects`
+- 开机启动，不依赖用户登录；仅在非正常退出时重启
 
 ```sh
 sudo launchctl bootstrap system /Library/LaunchDaemons/ai.deepseek.dsh-remote.plist
@@ -186,13 +226,7 @@ sudo launchctl print system/ai.deepseek.dsh-remote
 
 ## 私有 TLS 证书
 
-优先使用具有公网可信证书的域名。Hub 使用私有 CA 或自签名证书时，只把 CA 证书复制到远程主机，并配置：
-
-```sh
-NODE_EXTRA_CA_CERTS=/etc/dsh-remote/dsh-ca.pem
-```
-
-不得使用 `NODE_TLS_REJECT_UNAUTHORIZED=0`，也不能把永久性的 `curl -k` 作为安装方案。下载的包必须在执行前完成来源认证和完整性校验。
+优先使用具有公网可信证书的域名。Hub 使用私有 CA 或自签名证书时，使用上文的 `--ca-file` 首次引导；安装器只复制 CA 证书，并在生成的服务中设置 `NODE_EXTRA_CA_CERTS`。不得使用 `NODE_TLS_REJECT_UNAUTHORIZED=0` 或 `curl -k`；Node 与 daemon 下载均在安装前完成来源认证和 SHA-256 校验。
 
 ## 验证
 

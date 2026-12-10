@@ -13,6 +13,11 @@ async function sameFile(handle: FileHandle, path: string): Promise<boolean> {
   return opened.dev === resolved.dev && opened.ino === resolved.ino
 }
 
+export function isUnavailableRootError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code
+  return code === 'ENOENT' || code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR'
+}
+
 async function canonicalRoots(roots: readonly string[]): Promise<readonly string[]> {
   if (roots.length === 0) throw new Error('path operation denied: no remote roots were supplied')
   const canonical: string[] = []
@@ -21,7 +26,7 @@ async function canonicalRoots(roots: readonly string[]): Promise<readonly string
     try {
       canonical.push(await realpath(root))
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if (!isUnavailableRootError(error)) throw error
     }
   }
   if (canonical.length === 0) throw new Error('path operation denied: none of the configured roots exist on this host')
